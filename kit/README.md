@@ -84,10 +84,10 @@
 
 ### 헬스 체크 (v1.2.3, CONTRACT §22)
 ```
-python .agentkit/agentkit.py health                      # 이 레포 채점 (100점, 합격 = 🔴0 그리고 80점 이상)
+python .agentkit/agentkit.py health --phase pre          # 검사 세트 (PASS·FAIL·SKIP, 합격 = 미승인 FAIL·SKIP 0). 끝낸 뒤 --phase post
 python <키> health --collab <공유 폴더> [--upto <파일>]   # 본부 TURN·REPORT 채점
 ```
-- 출력의 점수·지문을 Task §2 `사전 점검:`, §5 `사후 점검:`에 붙입니다. 같은 파일이면 누가 채점해도 점수·지문이 같습니다.
+- 출력의 "기록에 붙일 줄"을 Task §2 `사전 점검:`, §5 `사후 점검:`에 붙입니다. 같은 파일이면 누가 돌려도 지문이 같습니다. 검사 세트 목록: [CHECKS.md](CHECKS.md), 승인 장부: `worklog/APPROVALS.md` (CONTRACT §22-5).
 - 호칭 방식은 `worklog/NAMING.md`의 `profile:` (A `hq-nickname` 권장 · B `product-name` · C `custom`).
 
 ### 공유 구역 명령 (v1.2.2, CONTRACT §21)

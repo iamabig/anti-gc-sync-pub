@@ -25,5 +25,5 @@
 - 실측:
 - 문서:
 - 추측:
-- 사전 점검: `agentkit.py health --collab <폴더>` → <점수>점 (지문 <12자리>)
-- 사후 점검: `agentkit.py health --collab <폴더>` → <점수>점 (지문 <12자리>)
+- 사전 점검: `agentkit.py health --collab <폴더> --phase pre` → <출력의 "기록에 붙일 줄" 그대로>
+- 사후 점검: `agentkit.py health --collab <폴더> --phase post` → <출력의 "기록에 붙일 줄" 그대로>

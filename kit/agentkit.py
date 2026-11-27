@@ -22,8 +22,8 @@
 """
 import sys, os, re, json, hashlib, subprocess, datetime, glob, argparse, tempfile
 
-KIT_VERSION = "1.2.4"
-SPEC = "anti-gc-sync-pub v1.2.4"
+KIT_VERSION = "1.2.5-dev"
+SPEC = "anti-gc-sync-pub v1.2.5-dev"
 
 # ---- SSOT 상수 (TERMS.md와 같아야 함. `agentkit.py terms TERMS.md`로 비교) ----
 TERMS_COMPONENTS = ["AGS", "AGS-SPEC", "AGS-HQ-<코드>", "AGS-RS", "AGS-GR-<코드>", "AGS-KIT", "AGS-CI", "AGS-WL", "AGS-SHARE"]
@@ -594,6 +594,7 @@ def cmd_terms(args):
 
 # ---------------- collab (HQ 간 턴·보고서 파이프라인) ----------------
 RE_TURN_NAME = re.compile(r"^TURN-(\d{3})-(\d{2})_(" + CODE + r")_[a-z0-9-]+\.md$")
+COLLAB_BOARD_FILES = ("INDEX.md", "NAMING.md", "BOARD.md", "PROFILES.md", "APPROVALS.md", "FEEDBACK.md", "MAP.md")  # 상태판·장부 (v1.2.5, R8 r2)
 RE_REPORT_NAME = re.compile(r"^REPORT-(\d{8}-\d{4})-(" + CODE + r")_[a-z0-9-]+\.md$")
 
 
@@ -611,7 +612,7 @@ def _when(head):
 
 
 def collab_results(d, forbid, use_ledger=True, upto=None):
-    files = sorted(f for f in os.listdir(d) if f.endswith(".md") and not f.startswith("_") and f not in ("INDEX.md", "NAMING.md"))
+    files = sorted(f for f in os.listdir(d) if f.endswith(".md") and not f.startswith("_") and f not in COLLAB_BOARD_FILES)
     res = []
     since = parse_time(HEALTH_SINCE)
     naming = load_naming(d)
@@ -657,7 +658,7 @@ def collab_results(d, forbid, use_ledger=True, upto=None):
                     res.append(r("R9", "warn", f"{f}: 호칭 {h}"))
                 miss = prepost_missing(text)
                 if miss:
-                    res.append(r("R10", "warn", f"{f}: {'·'.join(miss)} 점검 줄 없음 (`사전 점검: agentkit.py health --collab … → N점`)"))
+                    res.append(r("R10", "warn", f"{f}: {'·'.join(miss)} 점검 줄 없음 (`사전 점검: agentkit.py health --collab … → 세트 … · 검사 N/M …`)"))
             if mt:
                 turns.setdefault(mt.group(1), []).append((mt.group(2), code, head.get("다음 턴", "") or next((v for k, v in head.items() if "다음 턴" in k), ""), f))
         for pat in forbid:
@@ -780,7 +781,7 @@ NAMING_PROFILES = {
 }
 NAMING_DEFAULT = "hq-nickname"
 HEALTH_SINCE = "2026-11-24 19:00"  # 공통 공유 폴더(TURN·REPORT)에서 R9·R10을 보기 시작한 시각
-RE_PREPOST = re.compile(r"(사전|사후)\s*점검\s*[:：][^\n]*?(\d{1,3})\s*(?:점|/\s*100)")
+RE_PREPOST = re.compile(r"(사전|사후)\s*점검\s*[:：][^\n]*?(?:(\d{1,3})\s*(?:점|/\s*100)|검사\s*\d+\s*/\s*\d+)")
 RE_PROFILE = re.compile(r"^\s*-?\s*profile\s*[:：]\s*`?([a-z][a-z-]+)`?", re.M)
 TPL_NAMING = """# NAMING — {repo} 호칭 (CONTRACT §22)
 
@@ -834,7 +835,7 @@ def _prose_lines(text):
     for n, line in enumerate(t.split("\n"), 1):
         if line.lstrip().startswith("```"):
             fence = not fence; continue
-        if fence:
+        if fence or "AGS-WM" in line:
             continue
         s = re.sub(r"`[^`]*`", " ", line)
         s = re.sub(r"\]\([^)]*\)", "]", s)
@@ -868,26 +869,132 @@ def naming_adopt_time(root):
     return datetime.datetime.fromtimestamp(int(ts[-1])) if ts else None
 
 
-def _health_score(res, detail_ids):
-    fail_n = sum(1 for x in res if x["level"] == "fail")
-    warn_n = sum(1 for x in res if x["level"] == "warn" and x["id"] not in detail_ids)
-    naming_n = sum(max(len(x["items"]), 1) for x in res if x["level"] == "warn" and x["id"] in ("C34", "R9"))
-    pp_n = sum(max(len(x["items"]), 1) for x in res if x["level"] == "warn" and x["id"] in ("C35", "R10"))
-    score = max(0, 100 - 10 * fail_n - 2 * warn_n - naming_n - 2 * pp_n)
-    return score, fail_n, warn_n, naming_n, pp_n
+# ---- 검사 세트 (v1.2.5): 감점 대신 PASS·FAIL·SKIP + 승인 장부 + 학습 ----
+CHECK_SET = "1.2.5"
+# 번호: (영역, 판, 이름). 점검의 판단이 바뀌면 판을 올리고 kit/CHECKS.md·CHANGELOG에 적는다.
+CHECKS = {
+    "C0": ("검사키", 1, "worklog/ 있음"),
+    "C1": ("기록", 1, "커밋마다 [TaskID]"), "C2": ("기록", 1, "INDEX ↔ Task 1:1"), "C3": ("기록", 1, "🟡 72시간 방치"),
+    "C4": ("기록", 1, "NOW.md 최신"), "C5": ("기록", 1, "🟢인데 워크스루·인수인계 빔"), "C6": ("기록", 1, "파일명·ID 규격"),
+    "C7": ("보고·연결", 1, "에이전트 전용 저장소 미러링"), "C8": ("보고·연결", 1, "글로벌 룰 버전"), "C9": ("보고·연결", 1, "escalate 목록"),
+    "C10": ("기록", 1, "실패 흔적 ↔ 사고 기록"), "C11": ("기록", 1, "코드·worklog 같은 커밋"), "C12": ("기록", 1, "Task ID 중복"),
+    "C13": ("기록", 1, "같은 work 키 진행 중 중복"), "C14": ("기록", 1, "P0·P1 확정 플랜"), "C15": ("기록", 1, "평가 누락"),
+    "C16": ("기록", 1, "bad-case ↔ BADCASES"), "C17": ("구현·결함", 1, "@impl ↔ IMPLEMENTATION"), "C18": ("구현·결함", 1, "MOCK 화면 표시"),
+    "C19": ("구현·결함", 1, "결함 방치"), "C20": ("배포·모드", 1, "검토 없는 배포"), "C21": ("배포·모드", 1, "작업 모드 마크"),
+    "C22": ("git", 1, "주인 없는 미커밋"), "C23": ("git", 1, "🟢인데 커밋 없음"), "C24": ("git", 1, "같은 폴더 브랜치 전환"),
+    "C25": ("git", 1, "원격에 없는 커밋"), "C26": ("git", 2, "남의 잠금 브랜치에 커밋"), "C27": ("기록", 1, "목록 Append-Only"),
+    "C28": ("기록", 1, "근거 없는 단정"), "C29": ("배포·모드", 1, "배포 설정 중복"), "C30": ("배포·모드", 1, "운영 확인·실측 범위"),
+    "C31": ("공유", 1, "공유 구역 워크스루 연결"), "C32": ("공유", 1, "24시간 넘은 턴"), "C33": ("공유", 1, "공유 구역 gitignore"),
+    "C34": ("호칭·점검", 1, "호칭"), "C35": ("호칭·점검", 2, "사전·사후 점검 줄"), "C37": ("시크릿", 1, "평문 시크릿"),
+    "R1": ("본부 협업", 1, "머리 표"), "R2": ("본부 협업", 1, "근거 절"), "R3": ("본부 협업", 1, "근거 없는 단정"),
+    "R4": ("본부 협업", 1, "금지 문자열"), "R5": ("본부 협업", 1, "보고서에 서명 없음"), "R6": ("본부 협업", 2, "Append-Only"),
+    "R7": ("본부 협업", 1, "다음 턴 순서"), "R8": ("본부 협업", 2, "이름 규격"), "R9": ("본부 협업", 2, "호칭"),
+    "R10": ("본부 협업", 2, "사전·사후 점검 줄"),
+}
+SKIP_NA = {"C1", "C7", "C8", "C22", "C24", "C26"}  # 구조상 건너뜀 → '해당없음' (승인 불필요)
+APPROVAL_FILE = "APPROVALS.md"
+APPROVAL_DAYS = 7
+BOTH_HQ = ("클로드HQ", "안티HQ")
+RE_EMPTY = re.compile(r"^[\s\-—·.…(없음)tbdTBD?]*$")
+
+
+def item_fp(cid, text):
+    t = re.sub(r"\s+", " ", re.sub(r"\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}", "", text)).strip()
+    return hashlib.sha1(f"{cid}|{t}".encode("utf-8")).hexdigest()[:8]
+
+
+def health_units(res, catalog_ids):
+    """점검 번호별로 묶음 → {id: {"status": PASS|FAIL|SKIP, "grade": 차단|경고|"", "items": [(fp, text)], "msg": str}}"""
+    rank = {"pass": 0, "info": 0, "skip": 1, "warn": 2, "fail": 3}
+    out = {}
+    for cid in catalog_ids:
+        out[cid] = {"status": "PASS", "grade": "", "items": [], "msg": "", "lv": "pass"}
+    for x in res:
+        cid = x["id"]
+        u = out.setdefault(cid, {"status": "PASS", "grade": "", "items": [], "msg": "", "lv": "pass"})
+        if rank[x["level"]] >= rank[u["lv"]]:
+            u["lv"], u["msg"] = x["level"], x["msg"]
+        if x["level"] in ("warn", "fail"):
+            texts = x.get("items") or [x["msg"]]
+            for t in texts:
+                u["items"].append((item_fp(cid, t), t, x["level"]))
+    for cid, u in out.items():
+        u["status"] = {"pass": "PASS", "info": "PASS", "skip": "SKIP", "warn": "FAIL", "fail": "FAIL"}[u["lv"]]
+        u["grade"] = "차단" if u["lv"] == "fail" else ("경고" if u["lv"] == "warn" else "")
+        if u["status"] == "SKIP":
+            u["skip_kind"] = "해당없음" if cid in SKIP_NA else "미룸"
+    return out
+
+
+def load_approvals(path, today):
+    """승인 장부: | 일시 | 점검 | 결과 | 대상 | 왜 승인했나 | 배운 것 | 다음 장치 | 만료 | 승인 | (모델) |"""
+    rows, bad = [], []
+    for cells in table_rows(read(path)):
+        c = [x.strip().strip("`") for x in cells]
+        if len(c) < 9 or not re.match(r"^(C|R)\d+$", c[1]):
+            continue
+        when, cid, kind, target, why, learned, nxt, exp, who = c[:9]
+        model = c[9] if len(c) > 9 else ""
+        row = {"when": when, "id": cid, "kind": kind.upper().replace(" ", ""), "target": target, "why": why, "learned": learned,
+               "next": nxt, "exp": exp, "who": who, "model": model, "valid": True, "why_bad": ""}
+        t0 = parse_time(when)
+        if RE_EMPTY.match(why) or RE_EMPTY.match(learned):
+            row["valid"], row["why_bad"] = False, "왜 승인했나·배운 것이 비어 있음"
+        elif re.match(r"^\d{4}-\d{2}-\d{2}$", exp):
+            if exp < today.strftime("%Y-%m-%d"):
+                row["valid"], row["why_bad"] = False, f"만료 {exp}"
+        elif re.match(r"^\d+\.\d+\.\d+$", exp):
+            if tuple(map(int, exp.split("."))) <= tuple(map(int, CHECK_SET.split("."))):
+                row["valid"], row["why_bad"] = False, f"만료 (세트 {exp}까지)"
+        elif t0 and (today - t0).days > APPROVAL_DAYS:
+            row["valid"], row["why_bad"] = False, f"만료 (기본 {APPROVAL_DAYS}일)"
+        rows.append(row)
+    return rows
+
+
+def _cosigned(who):
+    return "사용자" in who or all(h in who for h in BOTH_HQ)
+
+
+def judge_units(units, approvals):
+    """각 FAIL 항목·SKIP 점검에 유효한 승인이 있는지. 반환: 미승인 목록, 승인 사용 목록"""
+    open_, used = [], []
+    for cid, u in units.items():
+        if u["status"] == "FAIL":
+            for fp, text, lv in u["items"]:
+                hit = next((a for a in approvals if a["valid"] and a["id"] == cid and a["kind"] == "FAIL" and a["target"] == fp), None)
+                if not hit and lv == "warn":  # 경고급은 점검 전체 승인(*)도 받음 → '넓은 승인'으로 따로 셈
+                    hit = next((a for a in approvals if a["valid"] and a["id"] == cid and a["kind"] == "FAIL" and a["target"] == "*"), None)
+                if hit and lv == "fail" and (hit["target"] == "*" or not _cosigned(hit["who"])):
+                    hit = None  # 차단급은 항목마다, 두 HQ(또는 사용자) 함께 승인
+                if hit:
+                    used.append((cid, fp if hit["target"] != "*" else f"*{fp}", hit))
+                else:
+                    open_.append((cid, "FAIL", "차단" if lv == "fail" else "경고", fp, text))
+        elif u["status"] == "SKIP" and u.get("skip_kind") != "해당없음":
+            hit = next((a for a in approvals if a["valid"] and a["id"] == cid and a["kind"].startswith("SKIP") and a["target"] in ("*", cid)), None)
+            if hit and "못함" in hit["kind"] and not _cosigned(hit["who"]):
+                hit = None
+            (used.append((cid, "*", hit)) if hit else open_.append((cid, "SKIP", u["skip_kind"], "*", u["msg"])))
+    return open_, used
+
+
+def health_snapshot_path(base, collab):
+    return os.path.join(base, ".health-pre.json") if collab else os.path.join(base, SHARE_DIR, "health-pre.json")
 
 
 def cmd_health(args):
-    icon = {"pass": "🟢", "warn": "🟡", "fail": "🔴", "skip": "⚪", "info": "🔵"}
-    if args.collab:
-        d = os.path.abspath(args.collab)
-        res, nfiles = collab_results(d, args.forbid or [], use_ledger=False, upto=args.upto)
-        target, naming = f"공유 폴더 {os.path.basename(d)} (문서 {nfiles}개" + (f", ~{args.upto}" if args.upto else "") + ")", load_naming(d)
-        keyf = lambda x: (x["id"], x["level"], x["msg"].split(":")[0])
+    collab = bool(args.collab)
+    if collab:
+        base = os.path.abspath(args.collab)
+        res, nfiles = collab_results(base, args.forbid or [], use_ledger=False, upto=args.upto)
+        target, naming = f"공유 폴더 {os.path.basename(base)} (문서 {nfiles}개" + (f", ~{args.upto}" if args.upto else "") + ")", load_naming(base)
+        ids = [k for k in CHECKS if k.startswith("R")]
+        apath = os.path.join(base, APPROVAL_FILE)
     else:
-        root = repo_root()
+        base = repo_root()
         fd, tmp = tempfile.mkstemp(prefix="agentkit-health-", suffix=".json"); os.close(fd)  # 레포 안에 쓰지 않음
-        subprocess.run([sys.executable, os.path.abspath(__file__), "check", "--json", tmp], cwd=root,
+        subprocess.run([sys.executable, os.path.abspath(__file__), "check", "--json", tmp], cwd=base,
                        capture_output=True, text=True, encoding="utf-8", errors="replace")
         try:
             data = json.load(open(tmp, encoding="utf-8"))
@@ -896,20 +1003,82 @@ def cmd_health(args):
                 os.remove(tmp)
             except OSError:
                 pass
-        res, target, naming = data["results"], f"레포 {os.path.basename(root)}", load_naming(root)
-        keyf = lambda x: (x["id"], x["level"], str(len(x["items"])))
-    score, fail_n, warn_n, naming_n, pp_n = _health_score(res, ("C34", "C35", "R9", "R10"))
-    ok = fail_n == 0 and score >= args.min
-    fp = hashlib.sha256(json.dumps(sorted(keyf(x) for x in res if x["level"] in ("fail", "warn")), ensure_ascii=False).encode("utf-8")).hexdigest()[:12]
-    print(f"AGS health · {target} · agentkit {KIT_VERSION} · 호칭 {naming['profile']} ({naming['label']})")
-    print(f"점수 {score}/100 · {'🟢 합격' if ok else '🔴 불합격'} (기준: 🔴 0개 그리고 {args.min}점 이상) · 지문 {fp}")
-    print(f"- 🔴 {fail_n}개 (-10씩) · 🟡 {warn_n}개 (-2씩) · 호칭 위반 {naming_n}건 (-1씩) · 사전·사후 점검 누락 {pp_n}건 (-2씩)")
-    for x in res:
-        if x["level"] in ("fail", "warn"):
-            print(f"  {icon[x['level']]} {x['id']:<4} {x['msg']}")
-            for it in x.get("items", [])[:5]:
-                print(f"        - {it}")
-    print(f"➡️ 기록에 붙일 줄: `사전 점검: agentkit.py health → {score}점 (지문 {fp})` 또는 `사후 점검: … → {score}점 (지문 {fp})`")
+        res, target, naming = data["results"], f"레포 {os.path.basename(base)}", load_naming(base)
+        ids = sorted({x["id"] for x in res}, key=lambda s: (s[0], int(s[1:])))
+        apath = os.path.join(base, "worklog", APPROVAL_FILE)
+    today = parse_time(args.today) if getattr(args, "today", None) else now_local()
+    units = health_units(res, ids)
+    approvals = load_approvals(apath, today)
+    open_, used = judge_units(units, approvals)
+    n = {s: sum(1 for u in units.values() if u["status"] == s) for s in ("PASS", "FAIL", "SKIP")}
+    total = len(units)
+    checked = n["PASS"] + n["FAIL"]
+    fail_items = sum(len(u["items"]) for u in units.values() if u["status"] == "FAIL")
+    na = sum(1 for u in units.values() if u.get("skip_kind") == "해당없음")
+    f_ok = sum(1 for c, fp, a in used if fp != "*")
+    s_ok = sum(1 for c, fp, a in used if fp == "*")
+    wide = len({c for c, fp, a in used if fp.startswith("*") and fp != "*"})
+
+    # 사전·사후 비교 (6번): 이번에 생긴 FAIL은 승인으로 덮을 수 없음
+    snap = health_snapshot_path(base, collab)
+    cur_fps = sorted(f"{cid}:{fp}" for cid, u in units.items() if u["status"] == "FAIL" for fp, _, _ in u["items"])
+    phase_line, new_fail = "", []
+    if args.phase == "pre":
+        try:
+            os.makedirs(os.path.dirname(snap), exist_ok=True)
+            json.dump({"at": now_local().strftime("%Y-%m-%d %H:%M"), "set": CHECK_SET, "fails": cur_fps}, open(snap, "w", encoding="utf-8"))
+        except OSError as e:
+            print(f"⚠️ 사전 점검 기록을 저장하지 못함: {e}")
+    elif args.phase == "post":
+        try:
+            pre = json.load(open(snap, encoding="utf-8"))
+            before = set(pre["fails"])
+            new_fail = sorted(set(cur_fps) - before)
+            fixed = len(before - set(cur_fps)); carried = len(before & set(cur_fps))
+            phase_line = f" · 이번에 생긴 FAIL {len(new_fail)} · 고친 FAIL {fixed} · 넘긴 FAIL {carried} (사전 {pre['at']})"
+        except Exception:
+            phase_line = " · 사전 점검 기록 없음 (먼저 `health --phase pre`)"
+    unapproved = [o for o in open_ if f"{o[0]}:{o[3]}" not in new_fail]
+    ok = not open_ and not new_fail
+
+    fp = hashlib.sha256(json.dumps([CHECK_SET] + sorted(
+        [f"{cid}:{u['status']}:{len(u['items'])}" for cid, u in units.items()] + [f"{o[0]}:{o[3]}:open" for o in open_]),
+        ensure_ascii=False).encode("utf-8")).hexdigest()[:12]
+    print(f"AGS health · {target} · agentkit {KIT_VERSION} · 검사 세트 {CHECK_SET} · 호칭 {naming['profile']}")
+    print(f"검사 {checked}/{total} · PASS {n['PASS']} · FAIL {n['FAIL']} (항목 {fail_items}, 승인 {f_ok}" + (f", 넓은 승인 {wide}점검" if wide else "") + f") · SKIP {n['SKIP']} (해당없음 {na}, 승인 {s_ok})" + phase_line)
+    print(f"판정: {'🟢 합격' if ok else '🔴 불합격'} (기준: 미승인 FAIL·SKIP 0, 이번에 생긴 FAIL 0) · 지문 {fp}")
+    areas = {}
+    for cid, u in units.items():
+        a = CHECKS.get(cid, ("기타", 1, ""))[0]
+        areas.setdefault(a, [0, 0]); areas[a][1] += 1; areas[a][0] += u["status"] == "PASS"
+    print("영역: " + " · ".join(f"{a} {p}/{t}" for a, (p, t) in areas.items()))
+    if new_fail:
+        print("🔴 이번 작업이 새로 만든 FAIL (승인 불가, 고쳐야 함):")
+        for k in new_fail[:10]:
+            print(f"   - {k}")
+    if unapproved:
+        print("🔴 미승인 (고치거나 승인 장부에 '왜·배운 것'과 함께 승인):")
+        for cid, st, kind, f8, text in unapproved[:15]:
+            print(f"   - {cid} {st}·{kind} [{f8}] {text[:90]}")
+        print(f"   승인 줄 양식 ({'worklog/' if not collab else ''}{APPROVAL_FILE}): | 일시 | 점검 | FAIL 또는 SKIP-미룸·SKIP-못함 | 대상 지문 (점검 전체는 *, 차단급은 지문만) | 왜 승인했나 | 배운 것 | 다음 장치 | 만료(YYYY-MM-DD 또는 세트 판) | 승인한 사람 | 모델 |")
+    bad = [a for a in approvals if not a["valid"]]
+    if bad:
+        print(f"⚪ 효력 없는 승인 {len(bad)}줄: " + " · ".join(f"{a['id']}[{a['target']}] {a['why_bad']}" for a in bad[:6]))
+    # 학습 고리 (7번): 같은 점검을 여러 번 승인하면 장치가 필요
+    cnt = {}
+    for a in approvals:
+        cnt[a["id"]] = cnt.get(a["id"], 0) + 1
+    rep = {k: v for k, v in cnt.items() if v >= 2}
+    if rep:
+        print("📚 학습: " + " · ".join(f"{k} 승인 {v}회 → " + ("경고를 차단으로 올리자는 제안" if v >= 3 else "장치 필요 (지적 장부 FEEDBACK에 올림)") for k, v in sorted(rep.items())))
+    models = {}
+    for a in approvals:
+        if a["model"]:
+            models[a["model"]] = models.get(a["model"], 0) + 1
+    if models:
+        print("📚 모델별 승인 수: " + " · ".join(f"{m} {c}" for m, c in sorted(models.items())))
+    label = {"pre": "사전 점검", "post": "사후 점검"}.get(args.phase, "사전 점검")
+    print(f"➡️ 기록에 붙일 줄: `{label}: agentkit.py health → 세트 {CHECK_SET} · 검사 {checked}/{total} · PASS {n['PASS']} · FAIL {n['FAIL']}(승인 {f_ok}) · SKIP {n['SKIP']}(해당없음 {na}, 승인 {s_ok}){phase_line} · {'합격' if ok else '불합격'} (지문 {fp})`")
     if args.strict and not ok:
         sys.exit(1)
 
@@ -1604,7 +1773,7 @@ def cmd_check(args):
             if t["status"] == "🟢":
                 miss = prepost_missing(txt)
                 if miss:
-                    c35.append(f"{tid}: {'·'.join(miss)} 점검 줄 없음 (`사전 점검: agentkit.py health → N점`)")
+                    c35.append(f"{tid}: {'·'.join(miss)} 점검 줄 없음 (`사전 점검: agentkit.py health --phase pre → 세트 … · 검사 N/M …`)")
         sd2 = os.path.join(root, SHARE_DIR)
         for e in share_entries(sd2) if os.path.isdir(sd2) else []:
             if e["time"] >= nadopt and RE_SHARE_NAME.match(e["file"]):
@@ -1828,7 +1997,9 @@ def main():
     q = ssp.add_parser("fleet"); q.add_argument("root"); q.add_argument("--all", action="store_true"); q.set_defaults(fn=cmd_share)
     p = sp.add_parser("health"); p.add_argument("--collab", help="TURN·REPORT 공유 폴더를 점검 (없으면 이 레포)")
     p.add_argument("--upto", help="--collab: 이 파일의 일시까지만 (두 HQ가 같은 범위로 채점)"); p.add_argument("--forbid", action="append")
-    p.add_argument("--min", type=int, default=80); p.add_argument("--strict", action="store_true"); p.set_defaults(fn=cmd_health)
+    p.add_argument("--min", type=int, default=80, help="(v1.2.5부터 쓰지 않음, 호환용)"); p.add_argument("--strict", action="store_true")
+    p.add_argument("--phase", choices=["pre", "post"], help="pre: 사전 점검 기록 저장 · post: 사전과 비교 (이번에 생긴 FAIL·고친 FAIL·넘긴 FAIL)")
+    p.add_argument("--today", help="시험용: 오늘 날짜 대신 (YYYY-MM-DD HH:MM)"); p.set_defaults(fn=cmd_health)
     p = sp.add_parser("doctor"); p.add_argument("--strict", action="store_true"); p.set_defaults(fn=cmd_doctor)
     p = sp.add_parser("version"); p.set_defaults(fn=lambda a: print(f"agentkit {KIT_VERSION} ({SPEC})"))
     a = ap.parse_args()
