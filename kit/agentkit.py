@@ -11,10 +11,14 @@
   hash <파일>                  글로벌 룰 블록의 버전과 SHA-256 (C8). 블록이 없으면 파일 전체 SHA-256
   terms <TERMS.md>             이 키의 SSOT 상수와 TERMS.md 비교 (다르면 종료코드 1)
   collab <폴더> [--forbid 문자열]… [--strict]
-                               에이전트 간 TURN·REPORT 문서 점검 R1~R8 (머리 표, 근거, 단정, 금지 문자열, 서명 위치, Append-Only, 턴 순서, 이름)
+                               에이전트 간 TURN·REPORT 문서 점검 R1~R11 (머리 표, 근거, 단정, 금지 문자열, 서명 위치, Append-Only, 턴 순서, 이름, 호칭, 점검 줄, 시각 린트)
+  collab new|board|mark        문서 자동 생성(대상·대체 포함), 턴 기반 BOARD 계산, LF 기준 워커마크 해시 고정 (v1.2.5)
   share new|import|index|fleet  레포 안 공유 구역(.agentshare/, gitignore) 번호 문서·자동 목차 (v1.2.2)
-  health [--collab 폴더] [--upto 파일] [--min 80] [--strict]
-                               헬스 체크 점수(100점)·합격 판정·지문. 사전·사후 점검 줄에 붙임 (v1.2.3)
+  health [--collab 폴더] [--upto 파일] [--who HQ] [--phase pre|post] [--doc 파일] [--strict]
+                               검사 세트 채점·합격 판정·지문·사전/사후 자동 부착 (v1.2.5)
+  ledger new|check|publish     Sprint Canon 원장 관리 및 빚 점검 C38 (v1.2.5)
+  public-audit [--strict] [--deny-file PATH] [--tag TAG]
+                               공개 저장소 개인정보·환경 정보·작업물 유출 점검 (v1.2.5)
   doctor [--strict]            설치 상태 점검
   version
 
@@ -22,8 +26,8 @@
 """
 import sys, os, re, json, hashlib, subprocess, datetime, glob, argparse, tempfile
 
-KIT_VERSION = "1.2.5-dev"
-SPEC = "anti-gc-sync-pub v1.2.5-dev"
+KIT_VERSION = "1.2.5"
+SPEC = "anti-gc-sync-pub v1.2.5"
 
 # ---- SSOT 상수 (TERMS.md와 같아야 함. `agentkit.py terms TERMS.md`로 비교) ----
 TERMS_COMPONENTS = ["AGS", "AGS-SPEC", "AGS-HQ-<코드>", "AGS-RS", "AGS-GR-<코드>", "AGS-KIT", "AGS-CI", "AGS-WL", "AGS-SHARE"]
@@ -451,10 +455,10 @@ TPL_INDEX = """# INDEX — {repo} 작업 타임라인
 """
 TPL_BAD = """# BADCASES — {repo} 배드 케이스 타임라인
 
-> 최신이 위. 1건 1줄. 상세는 해당 Task 파일 §8. 배드 케이스는 벌이 아니라 다음 작업을 위한 교훈입니다.
+> 최신이 위. 1건 1줄. 상세는 해당 Task 파일 §8. 배드 케이스는 벌이 아니라 다음 작업을 위한 교훈입니다. 종류: 개선(장치 없음) | 오류(장치 있음).
 
-| 일시 (KST) | Task ID | 에이전트 | 유형 | 한 줄 교훈 |
-|---|---|---|---|---|
+| 일시 (KST) | Task ID | 에이전트 | 유형 | 종류 | 한 줄 교훈 |
+|---|---|---|---|---|---|
 """
 TPL_IMPL = """# IMPLEMENTATION — {repo} 구현 상태 목록 (CONTRACT §16)
 
@@ -595,7 +599,26 @@ def cmd_terms(args):
 # ---------------- collab (HQ 간 턴·보고서 파이프라인) ----------------
 RE_TURN_NAME = re.compile(r"^TURN-(\d{3})-(\d{2})_(" + CODE + r")_[a-z0-9-]+\.md$")
 COLLAB_BOARD_FILES = ("INDEX.md", "NAMING.md", "BOARD.md", "PROFILES.md", "APPROVALS.md", "FEEDBACK.md", "MAP.md")  # 상태판·장부 (v1.2.5, R8 r2)
-RE_REPORT_NAME = re.compile(r"^REPORT-(\d{8}-\d{4})-(" + CODE + r")_[a-z0-9-]+\.md$")
+RE_REPORT_NAME = re.compile(r"^REPORT-(\d{8}-\d{4})(?:-[b-z])?-(" + CODE + r")_[a-z0-9-]+\.md$")
+R11_SINCE = "2026-12-07 03:15"
+CODE_ALIASES = {
+    "AG": ("AG", "안티HQ", "안티 세션", "Antigravity 본부", "Antigravity 세션"),
+    "CL": ("CL", "클로드HQ", "클로드 세션", "Claude 본부", "Claude 세션"),
+    "US": ("US", "사용자"),
+}
+
+
+def _ledger_entry(val):
+    if isinstance(val, dict):
+        return val.get("lines", []), val.get("first_seen", "")
+    if isinstance(val, list):
+        return val, ""
+    return [], ""
+
+
+def lf_sha8(path):
+    with open(path, "rb") as fp:
+        return hashlib.sha256(fp.read().replace(b"\r\n", b"\n")).hexdigest()[:8]
 
 
 def head_table(text):
@@ -611,10 +634,12 @@ def _when(head):
     return next((v for k, v in head.items() if "일시" in k), "")
 
 
-def collab_results(d, forbid, use_ledger=True, upto=None):
+def collab_results(d, forbid, use_ledger=True, upto=None, overrides=None):
+    overrides = overrides or {}
     files = sorted(f for f in os.listdir(d) if f.endswith(".md") and not f.startswith("_") and f not in COLLAB_BOARD_FILES)
     res = []
     since = parse_time(HEALTH_SINCE)
+    r11_since = parse_time(R11_SINCE)
     naming = load_naming(d)
     if upto:
         lim = parse_time(_when(head_table(read(os.path.join(d, upto))))) if os.path.exists(os.path.join(d, upto)) else None
@@ -627,14 +652,17 @@ def collab_results(d, forbid, use_ledger=True, upto=None):
     except Exception:
         ledger = {}
     new_ledger, turns = {}, {}
+    now_str = now_local().strftime("%Y-%m-%d %H:%M")
     for f in files:
-        text = read(os.path.join(d, f)).replace("\r\n", "\n")
+        fpath = os.path.join(d, f)
+        text = (overrides[f] if f in overrides else read(fpath)).replace("\r\n", "\n")
         mt, mr = RE_TURN_NAME.match(f), RE_REPORT_NAME.match(f)
         kind = "TURN" if mt else ("REPORT" if mr else ("LEGACY" if re.match(r"^(REQUEST|RESPONSE)-", f) else "OTHER"))
         if kind == "OTHER":
             res.append(r("R8", "warn", f"{f}: 이름 규격 밖 (TURN-NNN-NN_XX_slug.md / REPORT-YYYYMMDD-HHmm-XX_slug.md)"))
         head = head_table(text)
         writer = head.get("쓴쪽", "")
+        old_lines, old_first_seen = _ledger_entry(ledger.get(f))
         if kind in ("TURN", "REPORT"):
             code = (mt or mr).group(3 if mt else 2)
             if code not in AGENT_CODES:
@@ -659,15 +687,24 @@ def collab_results(d, forbid, use_ledger=True, upto=None):
                 miss = prepost_missing(text)
                 if miss:
                     res.append(r("R10", "warn", f"{f}: {'·'.join(miss)} 점검 줄 없음 (`사전 점검: agentkit.py health --collab … → 세트 … · 검사 N/M …`)"))
+            if when and r11_since and when >= r11_since:  # v1.2.5: 시각 린트(R11)
+                if mr:
+                    ftime = datetime.datetime.strptime(mr.group(1), "%Y%m%d-%H%M")
+                    if abs((when - ftime).total_seconds()) > 600:
+                        res.append(r("R11", "warn", f"{f}: 파일명 시각({ftime.strftime('%H:%M')})과 머리 일시({when.strftime('%H:%M')}) 10분 초과 차이"))
+                if old_first_seen:
+                    fs = parse_time(old_first_seen)
+                    if fs and abs((fs - when).total_seconds()) > 600:
+                        res.append(r("R11", "warn", f"{f}: 머리 일시({when.strftime('%Y-%m-%d %H:%M')})와 장부 첫 관측 시각({old_first_seen}) 10분 초과 차이"))
             if mt:
                 turns.setdefault(mt.group(1), []).append((mt.group(2), code, head.get("다음 턴", "") or next((v for k, v in head.items() if "다음 턴" in k), ""), f))
         for pat in forbid:
             if re.search(re.escape(pat), text, re.I):
                 res.append(r("R4", "fail", f"{f}: 공유 문서에 쓰면 안 되는 문자열 '{pat}'"))
         lines = [hashlib.sha1(l.strip().encode("utf-8")).hexdigest()[:12] for l in text.splitlines() if l.strip()]
-        new_ledger[f] = lines
+        new_ledger[f] = {"lines": lines, "first_seen": old_first_seen or now_str}
         if f in ledger:
-            gone = len(set(ledger[f]) - set(lines))
+            gone = len(set(old_lines) - set(lines))
             if gone:
                 res.append(r("R6", "fail", f"{f}: 지난 점검 이후 지워지거나 바뀐 줄 {gone}개 (Append-Only: 고칠 때는 덧붙이고 '정정'으로 표시)"))
     for f in ledger:
@@ -676,12 +713,29 @@ def collab_results(d, forbid, use_ledger=True, upto=None):
     for topic, lst in turns.items():
         lst.sort()
         for (n1, c1, nxt, f1), (n2, c2, _, f2) in zip(lst, lst[1:]):
-            if nxt and c2 not in nxt and "사용자" not in nxt:
+            aliases = CODE_ALIASES.get(c2, (c2,))
+            if nxt and not any(a in nxt for a in aliases) and "사용자" not in nxt:
                 res.append(r("R7", "warn", f"TURN-{topic}: {f1}의 다음 턴 '{nxt}'인데 {f2}는 {c2}가 씀"))
     if use_ledger:
         with open(ledger_p, "w", encoding="utf-8") as fp:
             json.dump(new_ledger, fp, ensure_ascii=False)
     return res, len(files)
+
+
+def _collab_budget(d):
+    today = now_local().strftime("%Y-%m-%d")
+    counts, today_cnt = {}, 0
+    for f in sorted(os.listdir(d)):
+        mt, mr = RE_TURN_NAME.match(f), RE_REPORT_NAME.match(f)
+        if not (mt or mr):
+            continue
+        code = (mt or mr).group(3 if mt else 2)
+        counts[code] = counts.get(code, 0) + 1
+        head = head_table(read(os.path.join(d, f)))
+        if _when(head).startswith(today):
+            today_cnt += 1
+    parts = [f"{k} {v}" for k, v in sorted(counts.items())]
+    return f"문서 예산: 오늘 {today_cnt}건 · 누적 {' / '.join(parts) or '없음'}"
 
 
 def cmd_collab(args):
@@ -694,10 +748,149 @@ def cmd_collab(args):
         print(f"{icon[x['level']]} {x['id']:<3} {x['msg']}")
     fails = sum(1 for x in res if x["level"] == "fail")
     print(f"요약: 🔴{fails} 🟡{sum(1 for x in res if x['level'] == 'warn')}" + (" · 문제 없음" if not res else ""))
+    print(_collab_budget(d))
     if not args.no_ledger:
         print(f"장부 갱신: {os.path.basename(ledger_p)} (다음 점검에서 지워진 줄을 찾는 기준)")
     if args.strict and fails:
         sys.exit(1)
+
+
+def cmd_collab_mark(args):
+    tokens = []
+    for fp in args.files:
+        p = os.path.abspath(fp)
+        if not os.path.isfile(p):
+            print(f"파일 없음: {fp}", file=sys.stderr); sys.exit(2)
+        h = lf_sha8(p)
+        bn = os.path.basename(p)
+        short = bn[:-3] if bn.endswith(".md") else bn
+        tok = f"{short}@{h}"
+        tokens.append(tok)
+        print(f"{bn} -> {tok}")
+    at = args.at or now_local().strftime("%Y-%m-%d %H:%M")
+    who = args.who or "안티HQ"
+    model = args.model or "-"
+    step = args.step or "-"
+    wm = f"AGS-WM v1 · who={who} · model={model} · at={at} · read={','.join(tokens) or '-'} · step={step}"
+    if args.replaces:
+        wm += f" · replaces={args.replaces}"
+    if args.fb:
+        wm += f" · fb={args.fb}"
+    print(f"`{wm}`")
+
+
+def cmd_collab_new(args):
+    d = os.path.abspath(args.dir or ".")
+    os.makedirs(d, exist_ok=True)
+    kind = args.kind.upper()
+    pos = list(args.rest)
+    topic = args.topic
+    if kind == "TURN" and pos and re.fullmatch(r"\d{1,3}", pos[0]):
+        topic = int(pos.pop(0))
+    if len(pos) < 2:
+        print("사용법: agentkit.py collab new <TURN|REPORT> [주제번호] <쓴쪽> <slug> [--dir <폴더>]"); sys.exit(2)
+    who, slug = pos[0].upper(), pos[1]
+    if who not in AGENT_CODES:
+        print(f"등록되지 않은 에이전트 코드: {who}"); sys.exit(2)
+    now = now_local()
+    now_str = now.strftime("%Y-%m-%d %H:%M")
+    target = args.target
+    if not target:
+        sha = git(d, "rev-parse", "--short=7", "HEAD").strip()
+        target = sha if sha else "-"
+    replaces = args.replaces or "-"
+    if kind == "TURN":
+        existing = [RE_TURN_NAME.match(f) for f in os.listdir(d)]
+        existing = [m for m in existing if m]
+        if topic is None:
+            topic = max([int(m.group(1)) for m in existing] or [0]) + 1
+        seq = max([int(m.group(2)) for m in existing if int(m.group(1)) == topic] or [0]) + 1
+        fname = f"TURN-{topic:03d}-{seq:02d}_{who}_{slug}.md"
+        nxt = args.next or ("안티HQ" if who == "CL" else "클로드HQ")
+        title = args.title or slug
+        body = (
+            f"# TURN-{topic:03d}-{seq:02d} · {title}\n\n"
+            f"| 쓴쪽 | 일시 (OS 시계, KST) | 주제 | 상태 | **다음 턴** |\n"
+            f"|---|---|---|---|---|\n"
+            f"| {who} | {now_str} | {title} | 🟡 진행 | {nxt} |\n\n"
+            f"> `대상:` {target} · `대체:` {replaces}\n\n"
+            f"## 1. 의견 · 내용\n-\n\n"
+            f"## 2. 근거\n- 실측(레포): \n- 문서: \n"
+        )
+    else:
+        base = f"REPORT-{now.strftime('%Y%m%d-%H%M')}"
+        suf = ""
+        for c in [""] + ["-" + ch for ch in "bcdefghijklmnopqrstuvwxyz"]:
+            cand = f"{base}{c}_{who}_{slug}.md"
+            if not os.path.exists(os.path.join(d, cand)):
+                fname = cand; break
+        title = args.title or slug
+        grade = args.grade or "L1 보고서 (CONTRACT §19)"
+        body = (
+            f"# REPORT · {title}\n\n"
+            f"| 쓴쪽 | 일시 (OS 시계, KST) | 등급 | 받는 쪽 | 관련 |\n"
+            f"|---|---|---|---|---|\n"
+            f"| {who} | {now_str} | {grade} | 사용자 | - |\n\n"
+            f"> `대상:` {target} · `대체:` {replaces}\n\n"
+            f"## 1. 결론\n-\n\n"
+            f"## 2. 근거\n- 실측(레포): \n- 문서: \n"
+        )
+    out_p = os.path.join(d, fname)
+    with open(out_p, "w", encoding="utf-8", newline="\n") as fp:
+        fp.write(body)
+    print(out_p)
+
+
+def cmd_collab_board(args):
+    d = os.path.abspath(args.dir or ".")
+    board_p = os.path.join(d, "BOARD.md")
+    old_user_col = {}
+    old_other_rows = {}
+    if os.path.isfile(board_p):
+        for cells in table_rows(read(board_p)):
+            if len(cells) >= 7 and cells[0].isdigit():
+                tnum = int(cells[0])
+                old_user_col[tnum] = cells[5]
+                old_other_rows[tnum] = cells
+    latest = {}
+    for f in sorted(os.listdir(d)):
+        m = RE_TURN_NAME.match(f)
+        if not m:
+            continue
+        tnum, seq, code = int(m.group(1)), int(m.group(2)), m.group(3)
+        head = head_table(read(os.path.join(d, f)))
+        prev = latest.get(tnum)
+        if not prev or (seq, f) > (prev["seq"], prev["file"]):
+            latest[tnum] = {
+                "seq": seq, "file": f, "code": code,
+                "when": _when(head), "topic": head.get("주제", f),
+                "status": head.get("상태", "🟡"),
+                "next": head.get("다음 턴", "") or next((v for k, v in head.items() if "다음 턴" in k), "—"),
+            }
+    now_str = now_local().strftime("%Y-%m-%d %H:%M")
+    lines = [
+        "# BOARD — 열린 주제 판 (클로드HQ · 안티HQ 공동)", "",
+        "> `agentkit.py collab board`로 턴 머리 표에서 계산한 상태판입니다.",
+        f"> 갱신: {now_str} · 계산 ({_collab_budget(d)})", "",
+        "| # | 주제 | 판 | 마지막 문서 | 다음 | 사용자가 정할 것 | 상태 |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    all_topics = sorted(set(latest) | set(old_other_rows))
+    for tnum in all_topics:
+        if tnum in latest:
+            info = latest[tnum]
+            ucol = old_user_col.get(tnum, "—")
+            lines.append(f"| {tnum} | {info['topic'][:50]} | v1.2.5 | {info['file'][:-3]} ({info['when']}) | {info['next']} | {ucol} | {info['status']} |")
+        else:
+            r0 = old_other_rows[tnum]
+            lines.append("| " + " | ".join(r0[:7]) + " |")
+    text = "\n".join(lines) + "\n"
+    if args.write:
+        with open(board_p, "w", encoding="utf-8", newline="\n") as fp:
+            fp.write(text)
+        print(f"BOARD 갱신 완료: {board_p} (주제 {len(all_topics)}개)")
+    else:
+        print(text)
 
 
 # ---------------- context ----------------
@@ -753,6 +946,9 @@ def cmd_context(args):
     out = [f"# 컨텍스트 팩 ({SPEC}, agentkit {KIT_VERSION}) — {os.path.basename(root)}",
            "> 이 출력만 읽고 시작합니다. 과거 Task가 더 필요하면 INDEX에서 찾아 그 파일 하나만 여세요.", ""]
     out += git_block(root, now) + [""]
+    latest_sp = read(os.path.join(wl, "sprints", "LATEST.md"))
+    if latest_sp.strip():
+        out += ["## Sprint Canon (worklog/sprints/LATEST.md)", latest_sp.strip(), ""]
     out += ["## NOW.md", now.strip(), ""]
     out += share_context(root, [task_id_of(t) for t in tasks if t["status"] in OPEN or (args.work and t["fm"].get("work") == args.work)])
     oi, od = open_items(wl)
@@ -886,12 +1082,13 @@ CHECKS = {
     "C28": ("기록", 1, "근거 없는 단정"), "C29": ("배포·모드", 1, "배포 설정 중복"), "C30": ("배포·모드", 1, "운영 확인·실측 범위"),
     "C31": ("공유", 1, "공유 구역 워크스루 연결"), "C32": ("공유", 1, "24시간 넘은 턴"), "C33": ("공유", 1, "공유 구역 gitignore"),
     "C34": ("호칭·점검", 1, "호칭"), "C35": ("호칭·점검", 2, "사전·사후 점검 줄"), "C37": ("시크릿", 1, "평문 시크릿"),
+    "C38": ("기록", 1, "Sprint Canon 원장"),
     "R1": ("본부 협업", 1, "머리 표"), "R2": ("본부 협업", 1, "근거 절"), "R3": ("본부 협업", 1, "근거 없는 단정"),
     "R4": ("본부 협업", 1, "금지 문자열"), "R5": ("본부 협업", 1, "보고서에 서명 없음"), "R6": ("본부 협업", 2, "Append-Only"),
-    "R7": ("본부 협업", 1, "다음 턴 순서"), "R8": ("본부 협업", 2, "이름 규격"), "R9": ("본부 협업", 2, "호칭"),
-    "R10": ("본부 협업", 2, "사전·사후 점검 줄"),
+    "R7": ("본부 협업", 2, "다음 턴 순서"), "R8": ("본부 협업", 2, "이름 규격"), "R9": ("본부 협업", 2, "호칭"),
+    "R10": ("본부 협업", 2, "사전·사후 점검 줄"), "R11": ("본부 협업", 1, "시각 린트"),
 }
-SKIP_NA = {"C1", "C7", "C8", "C22", "C24", "C26"}  # 구조상 건너뜀 → '해당없음' (승인 불필요)
+SKIP_NA = {"C1", "C7", "C8", "C22", "C24", "C26", "C38"}  # 구조상 건너뜀 → '해당없음' (승인 불필요)
 APPROVAL_FILE = "APPROVALS.md"
 APPROVAL_DAYS = 7
 BOTH_HQ = ("클로드HQ", "안티HQ")
@@ -952,12 +1149,26 @@ def load_approvals(path, today):
     return rows
 
 
+def load_worker_models(base):
+    """PROFILES.md의 '실무' 티어 모델 목록 (단독 FAIL 승인 차단)."""
+    for p in (os.path.join(base, "PROFILES.md"), os.path.join(base, "worklog", "PROFILES.md")):
+        if os.path.isfile(p):
+            out = set()
+            for cells in table_rows(read(p)):
+                c = [x.strip().strip("`") for x in cells]
+                if len(c) >= 3 and "실무" in c[2] and c[1]:
+                    out.add(c[1].lower())
+            return out
+    return set()
+
+
 def _cosigned(who):
     return "사용자" in who or all(h in who for h in BOTH_HQ)
 
 
-def judge_units(units, approvals):
+def judge_units(units, approvals, worker_models=None):
     """각 FAIL 항목·SKIP 점검에 유효한 승인이 있는지. 반환: 미승인 목록, 승인 사용 목록"""
+    worker_models = worker_models or set()
     open_, used = [], []
     for cid, u in units.items():
         if u["status"] == "FAIL":
@@ -967,6 +1178,9 @@ def judge_units(units, approvals):
                     hit = next((a for a in approvals if a["valid"] and a["id"] == cid and a["kind"] == "FAIL" and a["target"] == "*"), None)
                 if hit and lv == "fail" and (hit["target"] == "*" or not _cosigned(hit["who"])):
                     hit = None  # 차단급은 항목마다, 두 HQ(또는 사용자) 함께 승인
+                if hit and hit.get("model", "").strip().lower() in worker_models and not _cosigned(hit["who"]):
+                    hit["valid"], hit["why_bad"] = False, "실무 티어 모델 단독 승인 불가"
+                    hit = None
                 if hit:
                     used.append((cid, fp if hit["target"] != "*" else f"*{fp}", hit))
                 else:
@@ -979,37 +1193,98 @@ def judge_units(units, approvals):
     return open_, used
 
 
-def health_snapshot_path(base, collab):
-    return os.path.join(base, ".health-pre.json") if collab else os.path.join(base, SHARE_DIR, "health-pre.json")
+def _norm_who(who):
+    if not who:
+        return ""
+    w = who.strip()
+    if w in ("CL", "클로드HQ", "클로드 세션"):
+        return "CL"
+    if w in ("AG", "안티HQ", "안티 세션"):
+        return "AG"
+    if w in ("US", "사용자"):
+        return "US"
+    return re.sub(r"[^A-Za-z0-9_-]", "", w)
+
+
+def health_snapshot_path(base, collab, who=""):
+    nw = _norm_who(who)
+    if collab:
+        return os.path.join(base, f".health-pre.{nw}.json" if nw else ".health-pre.json")
+    return os.path.join(base, SHARE_DIR, f"health-pre.{nw}.json" if nw else "health-pre.json")
+
+
+def _attach_post_line(doc_path, line, collab):
+    raw = read(doc_path).replace("\r\n", "\n")
+    has_post = "사후" in {m.group(1) for m in RE_PREPOST.finditer(raw)}
+    entry = f"- 정정: {line}" if has_post else f"- {line}"
+    if collab:
+        if re.search(r"^##\s*(\d+\.\s*)?점검\s*덧붙임", raw, re.M):
+            out = raw.rstrip("\n") + "\n" + entry + "\n"
+        else:
+            out = raw.rstrip("\n") + "\n\n## 점검 덧붙임\n" + entry + "\n"
+    else:
+        if "## 5. 워크스루" in raw:
+            out = raw.rstrip("\n") + "\n" + entry + "\n"
+        else:
+            out = raw.rstrip("\n") + "\n\n" + entry + "\n"
+    with open(doc_path, "w", encoding="utf-8", newline="\n") as fp:
+        fp.write(out)
 
 
 def cmd_health(args):
     collab = bool(args.collab)
-    if collab:
-        base = os.path.abspath(args.collab)
-        res, nfiles = collab_results(base, args.forbid or [], use_ledger=False, upto=args.upto)
-        target, naming = f"공유 폴더 {os.path.basename(base)} (문서 {nfiles}개" + (f", ~{args.upto}" if args.upto else "") + ")", load_naming(base)
-        ids = [k for k in CHECKS if k.startswith("R")]
-        apath = os.path.join(base, APPROVAL_FILE)
-    else:
-        base = repo_root()
-        fd, tmp = tempfile.mkstemp(prefix="agentkit-health-", suffix=".json"); os.close(fd)  # 레포 안에 쓰지 않음
-        subprocess.run([sys.executable, os.path.abspath(__file__), "check", "--json", tmp], cwd=base,
-                       capture_output=True, text=True, encoding="utf-8", errors="replace")
-        try:
-            data = json.load(open(tmp, encoding="utf-8"))
-        finally:
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
-        res, target, naming = data["results"], f"레포 {os.path.basename(base)}", load_naming(base)
-        ids = sorted({x["id"] for x in res}, key=lambda s: (s[0], int(s[1:])))
-        apath = os.path.join(base, "worklog", APPROVAL_FILE)
     today = parse_time(args.today) if getattr(args, "today", None) else now_local()
+    doc_path = os.path.abspath(args.doc) if getattr(args, "doc", None) else None
+    who = getattr(args, "who", None) or ""
+    if doc_path and not os.path.isfile(doc_path):
+        print(f"--doc 파일을 찾을 수 없음: {doc_path}", file=sys.stderr); sys.exit(2)
+
+    def evaluate(attach_sim=False):
+        if collab:
+            base = os.path.abspath(args.collab)
+            ov = None
+            if attach_sim and doc_path:
+                bn = os.path.basename(doc_path)
+                raw_d = read(doc_path).replace("\r\n", "\n")
+                if "사후" not in {m.group(1) for m in RE_PREPOST.finditer(raw_d)}:
+                    ov = {bn: raw_d.rstrip("\n") + f"\n\n## 점검 덧붙임\n- 사후 점검: agentkit.py health → 세트 {CHECK_SET} · 검사 1/1 @{today.strftime('%H:%M')}\n"}
+            res, nfiles = collab_results(base, args.forbid or [], use_ledger=False, upto=args.upto, overrides=ov)
+            target = f"공유 폴더 {os.path.basename(base)} (문서 {nfiles}개" + (f", ~{args.upto}" if args.upto else "") + ")"
+            naming = load_naming(base)
+            ids = [k for k in CHECKS if k.startswith("R")]
+            apath = os.path.join(base, APPROVAL_FILE)
+        else:
+            base = repo_root()
+            fd, tmp = tempfile.mkstemp(prefix="agentkit-health-", suffix=".json"); os.close(fd)
+            subprocess.run([sys.executable, os.path.abspath(__file__), "check", "--json", tmp], cwd=base,
+                           capture_output=True, text=True, encoding="utf-8", errors="replace")
+            try:
+                data = json.load(open(tmp, encoding="utf-8"))
+            finally:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+            res, target, naming = data["results"], f"레포 {os.path.basename(base)}", load_naming(base)
+            if attach_sim and doc_path:
+                tid = task_id_of(parse_task(doc_path))
+                for x in res:
+                    if x["id"] == "C35":
+                        items = [it for it in x.get("items", []) if not it.startswith(tid + ":") or "사전" in it]
+                        x["items"] = items
+                        if not items and x["level"] != "pass":
+                            x["level"] = "pass"
+                            x["msg"] = "🟢 사전·사후 점검(health 점수) 기록 통과"
+            ids = sorted({x["id"] for x in res}, key=lambda s: (s[0], int(s[1:])))
+            apath = os.path.join(base, "worklog", APPROVAL_FILE)
+        return base, res, target, naming, ids, apath
+
+    sim = bool(args.phase == "post" and doc_path)
+    base, res, target, naming, ids, apath = evaluate(attach_sim=sim)
     units = health_units(res, ids)
     approvals = load_approvals(apath, today)
-    open_, used = judge_units(units, approvals)
+    worker_models = load_worker_models(base)
+    open_, used = judge_units(units, approvals, worker_models=worker_models)
     n = {s: sum(1 for u in units.values() if u["status"] == s) for s in ("PASS", "FAIL", "SKIP")}
     total = len(units)
     checked = n["PASS"] + n["FAIL"]
@@ -1020,13 +1295,13 @@ def cmd_health(args):
     wide = len({c for c, fp, a in used if fp.startswith("*") and fp != "*"})
 
     # 사전·사후 비교 (6번): 이번에 생긴 FAIL은 승인으로 덮을 수 없음
-    snap = health_snapshot_path(base, collab)
+    snap = health_snapshot_path(base, collab, who)
     cur_fps = sorted(f"{cid}:{fp}" for cid, u in units.items() if u["status"] == "FAIL" for fp, _, _ in u["items"])
     phase_line, new_fail = "", []
     if args.phase == "pre":
         try:
             os.makedirs(os.path.dirname(snap), exist_ok=True)
-            json.dump({"at": now_local().strftime("%Y-%m-%d %H:%M"), "set": CHECK_SET, "fails": cur_fps}, open(snap, "w", encoding="utf-8"))
+            json.dump({"at": today.strftime("%Y-%m-%d %H:%M"), "who": _norm_who(who), "set": CHECK_SET, "fails": cur_fps}, open(snap, "w", encoding="utf-8"))
         except OSError as e:
             print(f"⚠️ 사전 점검 기록을 저장하지 못함: {e}")
     elif args.phase == "post":
@@ -1044,6 +1319,13 @@ def cmd_health(args):
     fp = hashlib.sha256(json.dumps([CHECK_SET] + sorted(
         [f"{cid}:{u['status']}:{len(u['items'])}" for cid, u in units.items()] + [f"{o[0]}:{o[3]}:open" for o in open_]),
         ensure_ascii=False).encode("utf-8")).hexdigest()[:12]
+    label = {"pre": "사전 점검", "post": "사후 점검"}.get(args.phase, "사전 점검")
+    hm = today.strftime("%H:%M")
+    record_line = f"{label}: agentkit.py health → 세트 {CHECK_SET} · 검사 {checked}/{total} · PASS {n['PASS']} · FAIL {n['FAIL']}(승인 {f_ok}) · SKIP {n['SKIP']}(해당없음 {na}, 승인 {s_ok}){phase_line} · {'합격' if ok else '불합격'} (지문 {fp}) @{hm}"
+
+    if args.phase == "post" and doc_path:
+        _attach_post_line(doc_path, record_line, collab)
+
     print(f"AGS health · {target} · agentkit {KIT_VERSION} · 검사 세트 {CHECK_SET} · 호칭 {naming['profile']}")
     print(f"검사 {checked}/{total} · PASS {n['PASS']} · FAIL {n['FAIL']} (항목 {fail_items}, 승인 {f_ok}" + (f", 넓은 승인 {wide}점검" if wide else "") + f") · SKIP {n['SKIP']} (해당없음 {na}, 승인 {s_ok})" + phase_line)
     print(f"판정: {'🟢 합격' if ok else '🔴 불합격'} (기준: 미승인 FAIL·SKIP 0, 이번에 생긴 FAIL 0) · 지문 {fp}")
@@ -1064,7 +1346,6 @@ def cmd_health(args):
     bad = [a for a in approvals if not a["valid"]]
     if bad:
         print(f"⚪ 효력 없는 승인 {len(bad)}줄: " + " · ".join(f"{a['id']}[{a['target']}] {a['why_bad']}" for a in bad[:6]))
-    # 학습 고리 (7번): 같은 점검을 여러 번 승인하면 장치가 필요
     cnt = {}
     for a in approvals:
         cnt[a["id"]] = cnt.get(a["id"], 0) + 1
@@ -1077,8 +1358,9 @@ def cmd_health(args):
             models[a["model"]] = models.get(a["model"], 0) + 1
     if models:
         print("📚 모델별 승인 수: " + " · ".join(f"{m} {c}" for m, c in sorted(models.items())))
-    label = {"pre": "사전 점검", "post": "사후 점검"}.get(args.phase, "사전 점검")
-    print(f"➡️ 기록에 붙일 줄: `{label}: agentkit.py health → 세트 {CHECK_SET} · 검사 {checked}/{total} · PASS {n['PASS']} · FAIL {n['FAIL']}(승인 {f_ok}) · SKIP {n['SKIP']}(해당없음 {na}, 승인 {s_ok}){phase_line} · {'합격' if ok else '불합격'} (지문 {fp})`")
+    print(f"➡️ 기록에 붙일 줄: `{record_line}`")
+    if args.phase == "post" and doc_path:
+        print(f"📎 사후 점검 줄 자동 부착 완료: {doc_path}")
     if args.strict and not ok:
         sys.exit(1)
 
@@ -1795,6 +2077,10 @@ def cmd_check(args):
                  f"평문 시크릿 🔴{len(s37)} · 의심 🟡{len(w37)} · 예외 표시({SECRET_ALLOW}) {a37}줄 (값은 앞 4글자만 표시. 이미 push된 키는 지워도 소용없음 → 재발급 먼저)",
                  s37 + w37))
 
+    # C38 Sprint Canon / LedgerGate (v1.2.5, CONTRACT §25)
+    lv38, msg38, items38 = check_ledger(root)
+    res.append(r("C38", lv38, msg38, items38))
+
     recent = []
     for line in index.splitlines():
         if line.startswith("|") and RE_ID_ANY.search(line):
@@ -1923,6 +2209,225 @@ def finish(args, root, res, locks, recent, oi, od, gsum):
         sys.exit(1)
 
 
+# ---------------- Sprint Canon / LedgerGate (v1.2.5, CONTRACT §25) ----------------
+def canon_mode(root):
+    cfg_p = os.path.join(root, ".agentkit", "config.json")
+    try:
+        cfg = json.load(open(cfg_p, encoding="utf-8"))
+        m = (cfg.get("canon") or {}).get("mode", "canon").strip().lower()
+        return m if m in ("canon", "ledgergate") else "canon"
+    except Exception:
+        return "canon"
+
+
+def check_ledger(root):
+    sprints_dir = os.path.join(root, "worklog", "sprints")
+    mode = canon_mode(root)
+    if not os.path.isdir(sprints_dir) and mode != "ledgergate":
+        return "skip", "worklog/sprints/ 미사용 (Sprint Canon 선택 모드)", []
+    if not os.path.isdir(sprints_dir):
+        return "fail", "ledgergate 모드인데 worklog/sprints/ 없음 (agentkit.py ledger new 필요)", ["worklog/sprints/ 없음"]
+    issues = []
+    latest_p = os.path.join(sprints_dir, "LATEST.md")
+    if not os.path.isfile(latest_p):
+        issues.append("worklog/sprints/LATEST.md 없음")
+    sprints = sorted(f for f in os.listdir(sprints_dir) if re.match(r"^SPRINT-\d{8}_[a-z0-9-]+\.md$", f))
+    for sf in sprints:
+        txt = read(os.path.join(sprints_dir, sf))
+        for sec in ("바뀐 것", "무효가 된 것", "다음 진입 안내"):
+            if sec not in txt:
+                issues.append(f"{sf}: 필수 절 '{sec}' 없음")
+    published = [sf for sf in sprints if "🟢 발행" in read(os.path.join(sprints_dir, sf))]
+    if sprints and not published and os.path.isfile(latest_p) and "아직 발행된 원장 없음" in read(latest_p):
+        pass
+    if published:
+        last_pub = published[-1]
+        ts_sha = git(root, "log", "-1", "--format=%H", "--", f"worklog/sprints/{last_pub}", "worklog/sprints/LATEST.md").strip()
+        if ts_sha:
+            debt = [l for l in git(root, "log", "--no-merges", f"{ts_sha}..HEAD", "--format=%h %s").splitlines()
+                    if l.strip() and "[hotfix]" not in l.lower()]
+            if debt:
+                issues.append(f"원장 빚 {len(debt)}건 ({last_pub} 이후 미반영 커밋: {', '.join(d.split()[0] for d in debt[:5])})")
+    if issues:
+        lv = "fail" if mode == "ledgergate" else "warn"
+        return lv, f"Sprint Canon({mode}) 점검 {len(issues)}건", issues
+    return "pass", f"Sprint Canon({mode}) 정상 (원장 {len(sprints)}개 · 발행 {len(published)}개)", []
+
+
+def cmd_ledger(args):
+    root = repo_root()
+    sprints_dir = os.path.join(root, "worklog", "sprints")
+    os.makedirs(sprints_dir, exist_ok=True)
+    sub = args.ledger_cmd
+    if sub == "new":
+        who = (args.who or "CL").upper()
+        if who not in AGENT_CODES:
+            print(f"등록되지 않은 에이전트 코드: {who}"); sys.exit(2)
+        now = now_local()
+        fname = f"SPRINT-{now.strftime('%Y%m%d')}_{args.slug}.md"
+        fpath = os.path.join(sprints_dir, fname)
+        if os.path.exists(fpath):
+            print(f"이미 존재하는 원장: {fpath}"); sys.exit(2)
+        tpl = (
+            f"# SPRINT-{now.strftime('%Y%m%d')} · {args.slug}\n\n"
+            f"- 상태: 🟡 초안 (발행 시 `ledger publish`가 `🟢 발행`으로 갱신)\n"
+            f"- 작성자: {who}\n"
+            f"- 시작일: {now.strftime('%Y-%m-%d')}\n"
+            f"- 발행일: (미발행)\n"
+            f"- 기준 커밋: (미발행)\n\n"
+            f"## 1. 바뀐 것 (요약)\n- 주요 변경:\n- 외부 동기화(Lovable 등 자동 커밋, 있으면):\n\n"
+            f"## 2. 결정 · 전후 카드 (그림 대신 글로: `전 / 바꿈 / 후`)\n- **[결정 1]**\n  - 전:\n  - 바꿈:\n  - 후:\n\n"
+            f"## 3. 무효가 된 것 (폐기안 — 다음 세션이 다시 꺼내지 말 것)\n- (없음)\n\n"
+            f"## 4. 다음 진입 안내 (3줄)\n1. 첫 진입 순서: `agentkit.py context` → `LATEST.md`\n2. 바로 이어할 일:\n3. 주의할 제약:\n"
+        )
+        with open(fpath, "w", encoding="utf-8", newline="\n") as fp:
+            fp.write(tpl)
+        latest_p = os.path.join(sprints_dir, "LATEST.md")
+        if not os.path.exists(latest_p):
+            with open(latest_p, "w", encoding="utf-8", newline="\n") as fp:
+                fp.write("# LATEST — 최신 Sprint Canon 원장 포인터\n\n- 최신 원장: (아직 발행된 원장 없음)\n")
+        print(fpath)
+    elif sub == "publish":
+        fpath = os.path.abspath(args.file)
+        if not os.path.isfile(fpath):
+            print(f"원장 파일 없음: {fpath}"); sys.exit(2)
+        txt = read(fpath).replace("\r\n", "\n")
+        now_s = now_local().strftime("%Y-%m-%d %H:%M")
+        sha = git(root, "rev-parse", "--short=7", "HEAD").strip() or "uncommitted"
+        txt = re.sub(r"^- 상태:.*$", "- 상태: 🟢 발행", txt, count=1, flags=re.M)
+        txt = re.sub(r"^- 발행일:.*$", f"- 발행일: {now_s}", txt, count=1, flags=re.M)
+        txt = re.sub(r"^- 기준 커밋:.*$", f"- 기준 커밋: `{sha}`", txt, count=1, flags=re.M)
+        with open(fpath, "w", encoding="utf-8", newline="\n") as fp:
+            fp.write(txt)
+        m = re.search(r"##\s*4\.\s*다음 진입 안내.*?\n(.*?)(?=^## |\Z)", txt, re.M | re.S)
+        guide = m.group(1).strip() if m else "1. `agentkit.py context` 확인"
+        bn = os.path.basename(fpath)
+        latest_txt = (
+            f"# LATEST — 최신 Sprint Canon 원장 포인터\n\n"
+            f"> `agentkit.py ledger publish` 자동 갱신 ({now_s})\n\n"
+            f"- 최신 원장: [{bn}]({bn})\n"
+            f"- 발행일: {now_s}\n"
+            f"- 기준 커밋: `{sha}`\n\n"
+            f"## 다음 진입 안내 (3줄)\n{guide}\n"
+        )
+        with open(os.path.join(sprints_dir, "LATEST.md"), "w", encoding="utf-8", newline="\n") as fp:
+            fp.write(latest_txt)
+        print(f"발행 완료: {bn} → LATEST.md ({sha})")
+    elif sub == "check":
+        lv, msg, items = check_ledger(root)
+        icon = {"pass": "🟢", "warn": "🟡", "fail": "🔴", "skip": "⚪"}[lv]
+        print(f"{icon} C38 {msg}")
+        for it in items:
+            print(f"   - {it}")
+        if args.strict and lv == "fail":
+            sys.exit(1)
+
+
+# ---------------- public-audit (v1.2.5, 공개 저장소 개인정보·환경 유출 검사) ----------------
+PUBLIC_FORBID_DIRS = ("worklog", ".agentkit", ".agentshare")
+PUBLIC_ALLOWED_EMAIL_DOMAINS = ("example.com", "example.org", "users.noreply.github.com", "anthropic.com", "openai.com")
+RE_PUB_EMAIL = re.compile(r"(?<![:/\w])[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})")
+RE_PUB_PATH = re.compile(r"(?:[A-Za-z]:\\(?:Users|home)|/(?:Users|home)/)[^\s`\"'<>]+", re.I)
+RE_PUB_SSH_ALIAS = re.compile(r"github\.com-[A-Za-z0-9_-]{3,}", re.I)
+RE_PUB_PRIVATE_IP = re.compile(r"\b(?:192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b")
+
+
+def cmd_public_audit(args):
+    root = os.path.abspath(args.dir or repo_root())
+    deny_terms = []
+    if args.deny_file:
+        dp = os.path.abspath(args.deny_file)
+        if not os.path.isfile(dp):
+            print(f"--deny-file 없음: {dp}", file=sys.stderr); sys.exit(2)
+        try:
+            rel_dp = os.path.relpath(dp, root).replace("\\", "/")
+            if not rel_dp.startswith("..") and (git(root, "ls-files", rel_dp).strip() or not git_ok(root, "check-ignore", "-q", rel_dp)):
+                print(f"🔴 차단: --deny-file({rel_dp})이 공개 저장소 내부에 있습니다. 공개 깃 밖 로컬 경로에 두세요.")
+                sys.exit(1)
+        except ValueError:
+            pass
+        for raw_l in read(dp).splitlines():
+            term = raw_l.strip()
+            if term and not term.startswith("#"):
+                deny_terms.append(term)
+
+    hits, tree_mode = [], "working-tree"
+    files_data = []  # (rel_path, text_or_None)
+    if args.tag:
+        tree_mode = f"tag:{args.tag}"
+        if git(root, "remote").strip():
+            subprocess.run(["git", "-C", root, "fetch", "origin", "tag", args.tag, "--quiet"],
+                           capture_output=True, text=True, timeout=30)
+        if not git_ok(root, "rev-parse", "--verify", "--quiet", f"refs/tags/{args.tag}"):
+            print(f"🔴 태그를 찾을 수 없음: {args.tag}"); sys.exit(2)
+        for rel in git(root, "ls-tree", "-r", "--name-only", args.tag).splitlines():
+            rel = rel.strip()
+            if not rel:
+                continue
+            r0 = subprocess.run(["git", "-C", root, "show", f"{args.tag}:{rel}"], capture_output=True)
+            files_data.append((rel, r0.stdout.decode("utf-8", "replace") if b"\x00" not in r0.stdout[:4096] else None))
+    else:
+        for dname in PUBLIC_FORBID_DIRS:
+            if os.path.exists(os.path.join(root, dname)):
+                hits.append(("P1 작업물 디렉터리", dname, 0, f"공개 저장소에 `{dname}/`가 존재함 (차단)"))
+        all_files = set(f.strip() for f in git(root, "ls-files").splitlines() if f.strip())
+        untracked = set(f.strip() for f in git(root, "ls-files", "--others", "--exclude-standard").splitlines() if f.strip())
+        for rel in sorted(all_files | untracked):
+            if "__pycache__/" in rel or rel.endswith(".pyc"):
+                hits.append(("실행 부산물", rel, 0, f"추적/미무시 캐시 파일: {rel}"))
+                continue
+            p = os.path.join(root, rel)
+            if not os.path.isfile(p) or rel.lower().endswith(SECRET_SKIP_EXT):
+                continue
+            try:
+                raw = open(p, "rb").read()
+            except OSError:
+                continue
+            files_data.append((rel, None if b"\x00" in raw[:4096] else raw.decode("utf-8", "replace")))
+        s37, _, _ = secret_scan(root)
+        for item in s37:
+            hits.append(("C37 시크릿", "-", 0, item))
+
+    for rel, txt in files_data:
+        norm_rel = rel.replace("\\", "/")
+        for dname in PUBLIC_FORBID_DIRS:
+            if norm_rel == dname or norm_rel.startswith(dname + "/"):
+                hits.append(("P1 작업물 경로", norm_rel, 0, f"공개 트리 안 금지 경로 `{norm_rel}`"))
+        if txt is None:
+            continue
+        is_audit_code = norm_rel in ("kit/agentkit.py", "PUBLIC_RELEASE_GUIDE.md") or norm_rel.startswith("kit/tests/")
+        for n, line in enumerate(txt.splitlines(), 1):
+            if "public-audit-allow" in line:
+                continue
+            if not RE_REMOTE_CRED.search(line):
+                for m in RE_PUB_EMAIL.finditer(line):
+                    dom = m.group(1).lower()
+                    if dom not in PUBLIC_ALLOWED_EMAIL_DOMAINS and not (is_audit_code and dom == "github.com"):
+                        hits.append(("이메일", norm_rel, n, m.group(0)))
+            if not is_audit_code:
+                m = RE_PUB_PATH.search(line)
+                if m and "<" not in m.group(0):
+                    hits.append(("로컬 경로", norm_rel, n, m.group(0)))
+                m = RE_PUB_SSH_ALIAS.search(line)
+                if m and "<" not in m.group(0):
+                    hits.append(("SSH 별칭", norm_rel, n, m.group(0)))
+                m = RE_PUB_PRIVATE_IP.search(line)
+                if m:
+                    hits.append(("사설 IP", norm_rel, n, m.group(0)))
+            for term in deny_terms:
+                if term.lower() in line.lower():
+                    hits.append(("금지 목록", norm_rel, n, term))
+
+    print(f"agentkit {KIT_VERSION} public-audit ({tree_mode}) · 파일 {len(files_data)}개 · 검출 {len(hits)}건")
+    for kind, f, ln, detail in hits:
+        loc = f"{f}:{ln}" if ln else f
+        print(f"🔴 [{kind}] `{loc}` → {detail}")
+    if not hits:
+        print("🟢 공개 저장소 유출 감사 통과 (0건)")
+    if args.strict and hits:
+        sys.exit(1)
+
+
 def cmd_doctor(args):
     root = repo_root()
     rows = []
@@ -1975,6 +2480,25 @@ def cmd_doctor(args):
 
 
 def main():
+    # collab 하위 명령(new|board|mark)과 기존 `collab <폴더>` 양쪽 모두 호환
+    if len(sys.argv) >= 3 and sys.argv[1] == "collab" and sys.argv[2] in ("new", "board", "mark"):
+        cap = argparse.ArgumentParser(prog="agentkit collab", description="본부 협업 턴·상태판·워커마크 도구")
+        csp = cap.add_subparsers(dest="collab_cmd", required=True)
+        q = csp.add_parser("new"); q.add_argument("kind", choices=["TURN", "REPORT", "turn", "report"])
+        q.add_argument("rest", nargs="+", help="[주제번호] <쓴쪽> <slug>")
+        q.add_argument("--topic", type=int); q.add_argument("--dir", default="."); q.add_argument("--next")
+        q.add_argument("--title"); q.add_argument("--target"); q.add_argument("--replaces"); q.add_argument("--grade")
+        q.set_defaults(fn=cmd_collab_new)
+        q = csp.add_parser("board"); q.add_argument("dir", nargs="?", default=".")
+        q.add_argument("--write", action="store_true"); q.set_defaults(fn=cmd_collab_board)
+        q = csp.add_parser("mark"); q.add_argument("files", nargs="+")
+        q.add_argument("--who", default="안티HQ"); q.add_argument("--model", default="-")
+        q.add_argument("--step", default="-"); q.add_argument("--replaces"); q.add_argument("--fb")
+        q.add_argument("--at"); q.set_defaults(fn=cmd_collab_mark)
+        ca = cap.parse_args(sys.argv[2:])
+        ca.fn(ca)
+        return
+
     ap = argparse.ArgumentParser(prog="agentkit", description="anti-gc-sync-pub 계약 검수 키 (AGS-KIT)")
     sp = ap.add_subparsers(dest="cmd", required=True)
     p = sp.add_parser("init"); p.add_argument("--who", default="XX"); p.set_defaults(fn=cmd_init)
@@ -1999,7 +2523,15 @@ def main():
     p.add_argument("--upto", help="--collab: 이 파일의 일시까지만 (두 HQ가 같은 범위로 채점)"); p.add_argument("--forbid", action="append")
     p.add_argument("--min", type=int, default=80, help="(v1.2.5부터 쓰지 않음, 호환용)"); p.add_argument("--strict", action="store_true")
     p.add_argument("--phase", choices=["pre", "post"], help="pre: 사전 점검 기록 저장 · post: 사전과 비교 (이번에 생긴 FAIL·고친 FAIL·넘긴 FAIL)")
+    p.add_argument("--who", help="사전·사후 기록을 HQ·에이전트별로 분리 (예: CL, AG)")
+    p.add_argument("--doc", help="--phase post 시 사후 점검 줄을 직접 붙일 대상 문서")
     p.add_argument("--today", help="시험용: 오늘 날짜 대신 (YYYY-MM-DD HH:MM)"); p.set_defaults(fn=cmd_health)
+    p = sp.add_parser("ledger"); lsp = p.add_subparsers(dest="ledger_cmd", required=True)
+    q = lsp.add_parser("new"); q.add_argument("slug"); q.add_argument("--who", default="CL"); q.set_defaults(fn=cmd_ledger)
+    q = lsp.add_parser("check"); q.add_argument("--strict", action="store_true"); q.set_defaults(fn=cmd_ledger)
+    q = lsp.add_parser("publish"); q.add_argument("file"); q.set_defaults(fn=cmd_ledger)
+    p = sp.add_parser("public-audit"); p.add_argument("--dir"); p.add_argument("--deny-file", help="공개 저장소 밖 로컬 금지 단어 목록")
+    p.add_argument("--tag", help="태그 기준 트리 재검사 (원격 동기화 시도)"); p.add_argument("--strict", action="store_true"); p.set_defaults(fn=cmd_public_audit)
     p = sp.add_parser("doctor"); p.add_argument("--strict", action="store_true"); p.set_defaults(fn=cmd_doctor)
     p = sp.add_parser("version"); p.set_defaults(fn=lambda a: print(f"agentkit {KIT_VERSION} ({SPEC})"))
     a = ap.parse_args()

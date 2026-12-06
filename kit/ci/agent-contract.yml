@@ -6,6 +6,7 @@ name: agent-contract
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled]
     paths: ["**"]
   push:
     branches: [main, master]

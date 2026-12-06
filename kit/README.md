@@ -2,8 +2,8 @@
 
 | 항목 | 값 |
 |---|---|
-| 키 버전 | 1.2.3 |
-| 맞춘 규격 | `anti-gc-sync-pub` v1.2.3 (이 저장소의 태그가 원본) |
+| 키 버전 | 1.2.5 |
+| 맞춘 규격 | `anti-gc-sync-pub` v1.2.5 (이 저장소의 태그가 원본) |
 | 실행 환경 | Python 3.9 이상, **표준 라이브러리만** (설치할 것 없음, node 불필요) |
 | 배포 | **사용자가** 각 레포에 설치합니다. 에이전트 본부(AGS-HQ)는 키를 만들고 관리만 합니다 |
 
@@ -11,10 +11,10 @@
 
 1. **컨텍스트 통제** (`context`): 새 세션이 읽을 내용을 정해진 크기의 팩 하나로 뽑습니다. 순서: **git 상태 → NOW → 열린 결함·남은 구현 → 진행 중 Task → 배드 케이스 → INDEX**.
 2. **번호 발급** (`new-id`): 겹치지 않는 Task ID(등록된 에이전트 코드), `IMP-`·`DEF-` 번호.
-3. **검수** (`check`): 계약 C1~C35. 신호등 출력, 대시보드·CI용 JSON(`agentkit-check/2`), CI Job Summary(마크다운).
-4. **시작 도우미** (`init`): worklog 양식 5종(NOW, INDEX, BADCASES, IMPLEMENTATION, DEFECTS). 있는 파일은 건드리지 않습니다.
-5. **자기 보고** (`hash`), **용어 비교** (`terms TERMS.md`), **설치 점검** (`doctor`).
-6. **에이전트 간 문서 점검** (`collab <공통 구역 폴더> --forbid <쓰면 안 되는 문자열>`): TURN·REPORT의 머리 표, 근거 표시, 단정, 금지 문자열, 서명 위치, Append-Only(장부 `.collab-ledger.json`), 턴 순서, 이름 (R1~R8, CONTRACT §19-1).
+3. **검수** (`check`): 계약 C1~C35·C37·C38 (C36은 다음 판 예약). 신호등 출력, 대시보드·CI용 JSON(`agentkit-check/2`), CI Job Summary(마크다운).
+4. **시작 도우미** (`init`): worklog 양식 6종(NOW, INDEX, BADCASES, IMPLEMENTATION, DEFECTS, NAMING). 있는 파일은 건드리지 않습니다.
+5. **자기 보고** (`hash`), **용어 비교** (`terms TERMS.md`), **설치 점검** (`doctor`), **Sprint Canon** (`ledger new|check|publish`), **공개 저장소 유출 감사** (`public-audit`).
+6. **에이전트 간 문서 점검** (`collab <공통 구역 폴더> --forbid …`, `collab new|board|mark`): R1~R11 점검, `TARGET`/`REPLACES` 자동 문서 생성, 턴 기반 상태판 계산, LF 기준 워커마크 해시 고정.
 
 ## 2. 설치·갱신 (사용자)
 
@@ -81,14 +81,28 @@
 | **C33** | 🔴/🟡 | `.agentshare/` gitignore 누락·파일 커밋 🔴 (폴더 없음 🟡) |
 | **C34** | 🟡 | 본문 단독 기록 코드(`CL`·`AG`)·NAMING.md '쓰지 말 것' (CONTRACT §22) |
 | **C35** | 🟡 | 🟢 Task에 `사전 점검:`·`사후 점검:`(health 점수) 줄 없음 |
+| **C37** | 🔴/🟡 | 평문 시크릿 (확실한 키·`.env`·remote 토큰 🔴 / 설정 파일 비밀 칸·테스트 파일 🟡) |
+| **C38** | 🟡/🔴 | Sprint Canon 원장(`LATEST.md`·원장 빚, 기본 `canon` 🟡 / `ledgergate` 🔴, 미사용 시 해당없음) |
 
-### 헬스 체크 (v1.2.3, CONTRACT §22)
+### 헬스 체크 (v1.2.5, CONTRACT §22)
 ```
-python .agentkit/agentkit.py health --phase pre          # 검사 세트 (PASS·FAIL·SKIP, 합격 = 미승인 FAIL·SKIP 0). 끝낸 뒤 --phase post
-python <키> health --collab <공유 폴더> [--upto <파일>]   # 본부 TURN·REPORT 채점
+python .agentkit/agentkit.py health --phase pre --who <코드>        # 검사 세트 (HQ·에이전트별 사전 기록 분리)
+python .agentkit/agentkit.py health --phase post --who <코드> --doc <파일>  # 사후 비교 + 기록 줄 자동 부착
+python <키> health --collab <공유 폴더> [--upto <파일>] [--forbid …]
 ```
-- 출력의 "기록에 붙일 줄"을 Task §2 `사전 점검:`, §5 `사후 점검:`에 붙입니다. 같은 파일이면 누가 돌려도 지문이 같습니다. 검사 세트 목록: [CHECKS.md](CHECKS.md), 승인 장부: `worklog/APPROVALS.md` (CONTRACT §22-5).
+- 출력의 "기록에 붙일 줄"을 Task §2 `사전 점검:`, §5 `사후 점검:`에 붙입니다(`--doc` 전달 시 자동 부착). 같은 파일이면 누가 돌려도 지문이 같습니다. 검사 세트 목록: [CHECKS.md](CHECKS.md), 승인 장부: `worklog/APPROVALS.md` (CONTRACT §22-5, `PROFILES.md` `실무` 티어 단독 승인 불가).
 - 호칭 방식은 `worklog/NAMING.md`의 `profile:` (A `hq-nickname` 권장 · B `product-name` · C `custom`).
+
+### Sprint Canon 원장 · 협업 문서 · 공개 감사 (v1.2.5, CONTRACT §25 · PUBLIC_RELEASE_GUIDE)
+```
+python .agentkit/agentkit.py ledger new <slug> --who <코드>          # worklog/sprints/ 초안 생성
+python .agentkit/agentkit.py ledger publish worklog/sprints/<파일>   # 발행 + LATEST.md 갱신
+python .agentkit/agentkit.py ledger check                            # 원장 규격·빚 점검 (C38)
+python <키> collab new <TURN|REPORT> <작성자> <slug> [--dir …]       # OS 시계·대상:·대체: 자동 생성
+python <키> collab board <공유 폴더> [--write]                       # 턴 기반 BOARD 계산
+python <키> collab mark <파일...> --who <이름> --model <모델>        # LF 기준 sha256 워커마크
+python <키> public-audit --strict --deny-file <로컬비공개파일>       # 공개 저장소 push 전/후(--tag) 유출 검사
+```
 
 ### 공유 구역 명령 (v1.2.2, CONTRACT §21)
 ```
