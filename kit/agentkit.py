@@ -1544,7 +1544,7 @@ def cmd_share(args):
         for gitdir in sorted(glob.glob(os.path.join(root, "**", ".git"), recursive=True)):
             repo = os.path.dirname(gitdir)
             rel = os.path.relpath(repo, root).replace("\\", "/")
-            if rel.count("/") > 4 or any(part.startswith(".") and part not in (".",) for part in rel.split("/")):
+            if rel.count("/") > 4 or any((part.startswith(".") and part not in (".",)) or part == "_public" for part in rel.split("/")):
                 continue
             sd = os.path.join(repo, SHARE_DIR)
             if not os.path.isdir(sd):
@@ -2390,9 +2390,9 @@ def cmd_public_audit(args):
 
     for rel, txt in files_data:
         norm_rel = rel.replace("\\", "/")
-        for dname in PUBLIC_FORBID_DIRS:
+        for dname in PUBLIC_FORBID_DIRS + ("secrets",):
             if norm_rel == dname or norm_rel.startswith(dname + "/"):
-                hits.append(("P1 작업물 경로", norm_rel, 0, f"공개 트리 안 금지 경로 `{norm_rel}`"))
+                hits.append(("P1 금지 경로", norm_rel, 0, f"공개 트리 안 금지 경로 `{norm_rel}`"))
         if txt is None:
             continue
         is_audit_code = norm_rel in ("kit/agentkit.py", "PUBLIC_RELEASE_GUIDE.md") or norm_rel.startswith("kit/tests/")

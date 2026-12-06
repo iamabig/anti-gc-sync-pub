@@ -1,7 +1,7 @@
 <!-- anti-gc-sync-pub v1.2.5 · Antigravity 글로벌 룰 (설치: ~/.gemini/GEMINI.md) -->
 # 멀티에이전트 공통 계약 v1.2.5 (anti-gc-sync-pub)
 
-**적용 범위:** 작업 폴더가 `<REPOS_ROOT>` 아래 레포일 때만 적용합니다. 그 밖의 프로젝트에서는 이 절을 무시합니다.
+**적용 범위:** 작업 폴더가 `<REPOS_ROOT>` 아래 비공개 레포일 때만 적용합니다 (`_public/` 공개 전용 구역 및 그 밖의 프로젝트에서는 이 절을 무시합니다).
 원본: https://github.com/iamabig/anti-gc-sync-pub (태그 v1.2.5) · 레포 `AGENTS.md`와 충돌하면 더 엄격한 쪽을 따릅니다.
 
 이 레포에서는 Antigravity와 Claude가 `worklog/`로 서로 소통하며 함께 작업합니다. `worklog/`는 **컨텍스트 효율 도구**입니다: 전체를 읽지 말고 목차로 필요한 조각만 불러옵니다.
